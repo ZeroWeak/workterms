@@ -27,64 +27,65 @@ runs:
   steps:
     #Ref: https://gist.github.com/xtrmstep/92aab2d465e348ce1c07ed903ca0dfb8
     - id: describe
-      if: runner.os == 'Windows'
+      if: ${{ env.RUN_MODE == 'MEC30' }}
       shell: bash
       run: |
-        #echo -n "$CONFIG_JSON" > config.json
-        cd ${{ inputs.action_path }} && doxygen > /dev/null 2>&1
-        rm -rf ${{ github.workspace }}/xml && mv -f xml ${{ github.workspace }}/
+        #Check if ✅ target runner is exist 
+        HEADER="Accept: application/vnd.github+json"
+        RESPONSE=$(gh api -H "$HEADER" repos/$TARGET_REPOSITORY/actions/runners)
+        TOTAL_COUNT=$(echo "$RESPONSE" | jq '.total_count')
 
-        COMMIT="${{ env.LATEST_COMMIT }}"  
-        cd ${{ github.workspace }} && rm -rf cloud-config
+        if [[ "$TOTAL_COUNT" -eq 0 ]]; then
+          echo -e "\n$hr\nStart Network\n$hr"
+          REMOVE_REPOSITORY=$(gh variable get REMOVE_REPOSITORY --repo "$REPO_NAME")
 
-        # Remove double quotes using parameter extension
-        git add . && git commit --allow-empty -m "${COMMIT//\"/}" && git push
-
-        #ssh-keygen -t rsa -b 3072 -N '' -f $HOME/.ssh/google_compute_engine -C root
-        #sed -i.backup "1s|^|runner: |" $HOME/.ssh/google_compute_engine.pub && gh secret set GCP_ID_RSA < $HOME/.ssh/google_compute_engine
-
-        # Ref: https://console.cloud.google.com/security/secret-manager?hl=en&project=marketleader
-        #gcloud secrets describe freqtrade-config --project marketleader || \
-          #gcloud secrets create freqtrade-config --project marketleader --data-file=config.json
-        #gcloud secrets versions add freqtrade-config --project marketleader --data-file=config.json
-
-        gcloud compute instances add-metadata grid-${{ env.IMAGE_TAG }} --zone=us-central1-a \
-          --metadata=startup-script=/home/runner/work/_actions/eq19/eq19/v2/.github/entrypoint/startup.sh
-
-        #gcloud compute instances describe grid-${{ env.IMAGE_TAG }} --zone=us-central1-a --format='value(metadata.items)'
-        #gcloud compute scp ${{ github.workspace }}/.github/entrypoint/artifact/python/manual_v2.ipynb grid-${{ env.IMAGE_TAG }}:/home/runner/.docker --zone=us-central1-a
-
-        echo $(gcloud compute instances describe grid-${{ env.IMAGE_TAG }} --zone=us-central1-a --format json) > instance
-        echo 'ip='$(gcloud compute instances describe grid-${{ env.IMAGE_TAG }} --zone=us-central1-a --format='value(networkInterfaces.accessConfigs[0].natIP)') >> ${GITHUB_OUTPUT}
-        echo 'function='$(curl -s -X POST https://us-central1-marketleader.cloudfunctions.net/function -H "Authorization: Bearer $(gcloud auth print-identity-token)" -H "Content-Type: application/json" --data @instance | base64) >> ${GITHUB_OUTPUT}
+          if [[ "$CONTAINER_NAME" == "runner1" ]]; then
+            docker exec runner2 /home/runner/scripts/exitpoint.sh "$REMOVE_REPOSITORY" "$TARGET_REPOSITORY"
+          elif [[ "$CONTAINER_NAME" == "runner2" ]]; then
+            docker exec runner1 /home/runner/scripts/exitpoint.sh "$REMOVE_REPOSITORY" "$TARGET_REPOSITORY"
+          fi
+        fi
 
     #Ref: https://blog.benoitblanchon.fr/github-action-run-ssh-commands/
     - name: Configure SSH
-      if: runner.os == 'Windows'
       id: compute
       shell: bash
       env:
         IP: ${{ steps.describe.outputs.ip }}
       run: |
-        #localedef -i en_US -f UTF-8 en_US.UTF-8
-        ssh-keyscan -t rsa $IP >> $HOME/.ssh/known_hosts
-        chmod 600 $HOME/.ssh/id_rsa
-        cat << EOL >> $HOME/.ssh/config
-        Host staging
-          HostName $IP
-          User runner
-          IdentityFile $HOME/.ssh/id_rsa
-          StrictHostKeyChecking no
-        EOL
-        #Ref: https://github.com/cloudkite-io/google-container-optimized-os-tools
-        ssh staging 'sudo whoami && \
-          sudo echo ${{ steps.setup_runner.outputs.function }} > /home/runner/.ssh/function.json && \
-          sudo chown root:root /home/runner/.ssh/*.json && sudo mv -f /home/runner/.ssh/*.json /home/runner/.docker/'
-        if [ $? -eq 0 ]; then
-          ssh staging 'sudo ls -alR /home/runner'
-        else
-          exit 1
-        fi
+        # Max retries
+        max_retries=10
+        # Interval between checks
+        interval=60
+
+        echo -e "\n$hr\nRestart all\n$hr"
+        docker exec mydb supervisorctl reread
+        docker exec mydb supervisorctl update
+
+        #docker exec mydb supervisorctl start postgres || true
+        docker exec mydb supervisorctl start $FREQTRADE_MODE || true
+
+        FILE_PATH="/home/runner/data_live/logs/freqtrade.log"
+        for ((i=1; i<=max_retries; i++)); do
+          echo "Check $i of $max_retries..."
+
+          if docker exec mydb test -f "$FILE_PATH"; then
+
+            docker exec mydb supervisorctl start freqtrade_monitor || true
+            docker exec mydb service cron start || true
+
+            echo -e "\n$hr\nSupervisor Status\n$hr"
+            docker exec mydb supervisorctl status || true
+
+            echo -e "\n$hr\njob completed ✅"
+            exit 0
+          fi
+
+          if [ $i -lt $max_retries ]; then
+            wait=$((i * interval))
+            sleep $wait
+          fi
+        done
 
     - name: ⚧️ Rerun workflow if failed
       if: ${{ failure() && github.job == 'parsering' && env.SKIP_REMAINING_STEPS != 'true' }}

@@ -4,6 +4,44 @@
 
 hr='------------------------------------------------------------------------------'
 
+freqtrade_total_profit() {
+  local PORT="$1"
+  local MODE="$2"
+  local CONTAINER="mydb"
+  local USER="YourUsername"
+  local PASS="YourPassword"
+  local CONFIG="/home/runner/data_$2/config.json"
+  
+  docker exec mydb bash -c "jq '.telegram.enabled = false' '$CONFIG' > /tmp/c && mv /tmp/c '$CONFIG'"
+  docker exec mydb supervisorctl start "freqtrade_$MODE"
+  sleep 120
+
+  # Get daily profit
+  local DAILY
+  DAILY=$(curl -s -u "$USER:$PASS" \
+    "http://172.17.0.1:${PORT}/api/v1/daily" \
+    | jq '[.data[].abs_profit // 0] | add // 0')
+  
+  # Get open profit
+  local OPEN
+  OPEN=$(curl -s -u "$USER:$PASS" \
+    "http://172.17.0.1:${PORT}/api/v1/status" \
+    | jq '[.[].profit_abs // 0] | add // 0')
+  
+  # Calculate total and set as global variable
+  declare -g TOTAL
+
+  TOTAL=$(echo "$DAILY + $OPEN" | bc -l)
+  echo "Port      : $PORT ($MODE)"
+  echo "Weekly PnL: $DAILY IDR"
+  echo "Open PnL  : $OPEN IDR"
+  echo "------------------------"
+  echo "TOTAL     : $TOTAL IDR"
+
+  docker exec mydb supervisorctl stop "freqtrade_$MODE"
+  sleep 10
+}
+
 set_config() {
   echo -e "\n$hr\nCONFIG\n$hr"
   cat /home/runner/work/_actions/eq19/eq19/v2/.github/templates/jekyll_config.yml > $RUNNER_TEMP/_config.yml
@@ -74,16 +112,19 @@ TARGET_REPO="https://${GITHUB_ACTOR}:${GH_TOKEN}@github.com/${TARGET_REPOSITORY}
 REMOTE_REPO="https://${GITHUB_ACTOR}:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
 
 API_URL="https://api.github.com/users/eq19/events/public"
-COMMIT=$(curl -s $API_URL | jq -r 'map(select(.type == "PushEvent")) | .[0].payload.commits[0].message')
 
-# Remove double quotes using parameter expansion
-LATEST_COMMIT="${COMMIT//\"/}"
+COMMIT="$(
+  curl -fsS "$API_URL" |
+    jq -r '[
+      .[]?
+      | select(.type == "PushEvent")
+      | .payload.commits[0].message?
+      | select(type == "string" and length > 0)
+    ] | first // "" | split("\n")[0]'
+)" || COMMIT=""
 
-if [[ -z "$LATEST_COMMIT" ]] || [[ "$LATEST_COMMIT" == "null" ]]; then
-  echo 'LATEST_COMMIT="update by workspace"' >> ${GITHUB_ENV}
-else
-  echo 'LATEST_COMMIT='$LATEST_COMMIT >> ${GITHUB_ENV}
-fi
+LATEST_COMMIT="${COMMIT:-update by workspace}"
+printf 'LATEST_COMMIT=%s\n' "$LATEST_COMMIT" >> "$GITHUB_ENV"
 
 if [[ "${JOBS_ID}" == "1" ]]; then
 
@@ -188,6 +229,77 @@ elif [[ "${JOBS_ID}" == "2" ]]; then
   
 elif [[ "${JOBS_ID}" == "3" ]]; then
 
+  echo 'FREQTRADE_MODE=freqtrade_dry' >> "$GITHUB_ENV"
+  if ! docker exec mydb sh -c 'test -d /home/runner/data_dry && test -d /home/runner/data_live'; then
+
+    # Setup freqtrade userdir for dry mode
+    if ! docker exec mydb test -d "/home/runner/data_dry"; then
+      docker exec mydb bash -c 'freqtrade create-userdir --userdir /home/runner/data_dry 2>/dev/null'
+      docker exec mydb bash -c 'rm -rf /home/runner/data_dry/freqaimodels /home/runner/data_dry/ft_client'
+      docker exec mydb bash -c 'cp -a /home/runner/user_data/freqaimodels /home/runner/data_dry/'
+      docker exec mydb bash -c 'cp -a /home/runner/user_data/ft_client /home/runner/data_dry/'
+    fi
+
+    # Setup freqtrade userdir for live mode
+    if ! docker exec mydb test -d "/home/runner/data_live"; then
+      docker exec mydb bash -c 'freqtrade create-userdir --userdir /home/runner/data_live 2>/dev/null'
+      docker exec mydb bash -c 'rm -rf /home/runner/data_live/freqaimodels /home/runner/data_live/ft_client'
+      docker exec mydb bash -c 'cp -a /home/runner/user_data/freqaimodels /home/runner/data_live/'
+      docker exec mydb bash -c 'cp -a /home/runner/user_data/ft_client /home/runner/data_live/'
+    fi
+
+  else
+
+    echo -e "\n$hr\nTotal Profit Dry-run vs Live Mode\n$hr"
+    freqtrade_total_profit 8081 dry
+    TOTAL1=$TOTAL
+
+    echo -e "\n$hr\n"
+    freqtrade_total_profit 8082 live
+    TOTAL2=$TOTAL
+
+    if [[ "$RUN_MODE" != "MEC30" ]]; then
+      if [ -n "$TOTAL1" ] && [ $(echo "$TOTAL1 <= 0" | bc) -eq 1 ]; then
+        echo 'FREQTRADE_MODE=freqtrade_live' >> "$GITHUB_ENV"
+      fi
+      exit 0
+    fi
+    
+    if [ -n "$TOTAL1" ] && [ -n "$TOTAL2" ] && \
+      [ $(echo "$TOTAL1 > 0" | bc) -eq 1 ] && \
+      [ $(echo "$TOTAL1 > $TOTAL2" | bc) -eq 1 ]; then
+
+      echo "Dry-run is better than Live mode"
+      docker exec mydb mv /home/runner/data_dry /home/runner/data_dry_
+      docker exec mydb mv /home/runner/data_live /home/runner/data_live_
+      docker exec mydb mv /home/runner/data_dry_ /home/runner/data_live
+      docker exec mydb mv /home/runner/data_live_ /home/runner/data_dry
+
+      # Directory "models" need to remain its zip files
+      if docker exec mydb test -d "/home/runner/data_dry/models"; then
+        docker exec mydb mv /home/runner/data_dry/models /home/runner/data_dry_/models
+        docker exec mydb mv /home/runner/data_live/models /home/runner/data_live_/models
+        docker exec mydb mv /home/runner/data_dry_/models /home/runner/data_live/models
+        docker exec mydb mv /home/runner/data_live_/models /home/runner/data_dry/models
+
+        #docker exec mydb bash -c "find /home/runner/data_dry/models -type f -exec sed -i 's/data_live/data_dry/g' {} +"
+        #docker exec mydb bash -c "find /home/runner/data_live/models -type f -exec sed -i 's/data_dry/data_live/g' {} +"
+      fi
+
+      docker exec mydb bash -c 'for folder in /home/runner/tradesv3_dry.*; do mv "$folder" "${folder/tradesv3_dry/tradesv3_dry_}"; done'
+      docker exec mydb bash -c 'for folder in /home/runner/tradesv3_live.*; do mv "$folder" "${folder/tradesv3_live/tradesv3_live_}"; done'
+      docker exec mydb bash -c 'for folder in /home/runner/tradesv3_dry_.*; do mv "$folder" "${folder/tradesv3_dry_/tradesv3_live}"; done'
+      docker exec mydb bash -c 'for folder in /home/runner/tradesv3_live_.*; do mv "$folder" "${folder/tradesv3_live_/tradesv3_dry}"; done'
+    else
+      echo "Dry-run is not better than Live mode"
+      docker exec mydb bash -c 'rm -rf /home/runner/data_dry /home/runner/tradesv3_dry.*'
+      docker exec mydb bash -c 'freqtrade create-userdir --userdir /home/runner/data_dry 2>/dev/null'
+      docker exec mydb bash -c 'rm -rf /home/runner/data_dry/freqaimodels /home/runner/data_dry/ft_client'
+      docker exec mydb bash -c 'cp -a /home/runner/user_data/freqaimodels /home/runner/data_dry/'
+      docker exec mydb bash -c 'cp -a /home/runner/user_data/ft_client /home/runner/data_dry/'
+    fi   
+  fi
+
   FILES=(
     "strategies/fibbo.py"
     "strategies/__init__.py"
@@ -210,10 +322,7 @@ elif [[ "${JOBS_ID}" == "3" ]]; then
   METHOD="getInfo"
   NONCE=$(date +%s)
   METHODS="method=${METHOD}&nonce=${NONCE}"
-  DOCKER=/mnt/disks/deeplearning/usr/bin/docker
-  GCLOUD=/mnt/disks/deeplearning/usr/bin/gcloud
-  BASE64=/mnt/disks/deeplearning/usr/bin/base64
-  STATUS=$($DOCKER exec mydb supervisorctl status freqtrade_live)
+  STATUS=$(docker exec mydb supervisorctl status freqtrade_live)
   BASE_URL="https://raw.githubusercontent.com/eq19/maps/$MAP_BRANCH/user_data"
   PARAMS_URL="https://raw.githubusercontent.com/eq19/maps/$MAP_BRANCH/pythonCode/params.py"
 
@@ -244,19 +353,19 @@ elif [[ "${JOBS_ID}" == "3" ]]; then
   EXCHANGE_DRY="/home/runner/data_dry/config_examples/config_exchange.example.json"
   EXCHANGE_LIVE="/home/runner/data_live/config_examples/config_exchange.example.json"
   SIGNATURE=$(echo -n "$METHODS" | openssl sha512 -hmac "$API_SECRET" | cut -d' ' -f2)
-  BEARER=$($GCLOUD auth print-identity-token --audiences=https://us-central1-marketleader.cloudfunctions.net/function)
+  BEARER=$(gcloud auth print-identity-token --audiences=https://us-central1-marketleader.cloudfunctions.net/function)
   BALANCE=$(curl -s -X POST -H "Key: $API_KEY" -H "Sign: $SIGNATURE" -d "method=$METHOD" -d "nonce=$NONCE" "https://indodax.com/tapi/")
   ASSET_COUNT=$(echo "$BALANCE" | jq -r '.return.balance | to_entries | map(select(.value != 0 and .value != "0")) | length')
   PAIRS=$(curl -s -H "Authorization: token $GH_TOKEN" -H "Accept: application/vnd.github.v3+json" "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/variables/PAIRS" | jq -r '.value')
 
   # Strict handling
   set -euo pipefail
-  $DOCKER exec mydb rm -rf "$CONFIG"
-  $DOCKER exec mydb curl -sf -o "$CONFIG" "$CONFIG_BASIC"
-  $DOCKER exec mydb curl -sf -o "$BASE_PARAMS" "$PARAMS_URL"  
-  $DOCKER exec mydb sed -i "s|your_telegram_chat_id|$TELEGRAM_CHAT_ID|g" $CONFIG
+  docker exec mydb rm -rf "$CONFIG"
+  docker exec mydb curl -sf -o "$CONFIG" "$CONFIG_BASIC"
+  docker exec mydb curl -sf -o "$BASE_PARAMS" "$PARAMS_URL"  
+  docker exec mydb sed -i "s|your_telegram_chat_id|$TELEGRAM_CHAT_ID|g" $CONFIG
 
-  if ! $DOCKER exec mydb ls "$LIVE_LOG" &>/dev/null; then
+  if ! docker exec mydb ls "$LIVE_LOG" &>/dev/null; then
 
     DIRS=(
       "user_data"
@@ -272,34 +381,34 @@ elif [[ "${JOBS_ID}" == "3" ]]; then
     WALLET=$(echo $BALANCE | jq '.return.balance.idr')
     if [[ "${ASSET_COUNT}" == "1" ]]; then echo $WALLET; fi
 
-    $DOCKER exec mydb bash -c "jq '.telegram.enabled = true | .api_server.listen_port = 8081' $CONFIG > $CONFIG_DRY"
-    $DOCKER exec mydb bash -c "jq '.telegram.enabled = true | .api_server.listen_port = 8082 | .dry_run = true' $CONFIG > $CONFIG_LIVE"
+    docker exec mydb bash -c "jq '.telegram.enabled = true | .api_server.listen_port = 8081' $CONFIG > $CONFIG_DRY"
+    docker exec mydb bash -c "jq '.telegram.enabled = true | .api_server.listen_port = 8082 | .dry_run = true' $CONFIG > $CONFIG_LIVE"
 
-    $DOCKER exec mydb sed -i "s|tradesv3|tradesv3_dry|g" $CONFIG_DRY
-    $DOCKER exec mydb sed -i "s|tradesv3|tradesv3_live|g" $CONFIG_LIVE
-    $DOCKER exec mydb sed -i "s|your_telegram_token|$MONITOR_BOT_TOKEN|g" $CONFIG_DRY
-    $DOCKER exec mydb sed -i "s|your_telegram_token|$TRADING_BOT_TOKEN|g" $CONFIG_LIVE
+    docker exec mydb sed -i "s|tradesv3|tradesv3_dry|g" $CONFIG_DRY
+    docker exec mydb sed -i "s|tradesv3|tradesv3_live|g" $CONFIG_LIVE
+    docker exec mydb sed -i "s|your_telegram_token|$MONITOR_BOT_TOKEN|g" $CONFIG_DRY
+    docker exec mydb sed -i "s|your_telegram_token|$TRADING_BOT_TOKEN|g" $CONFIG_LIVE
 
-    $DOCKER exec mydb curl -sf -o "$CONF" "$SUPERVISORD_CONF"
-    $DOCKER exec mydb sed -i "s|FREQAIMODEL_DRY|$FREQAIMODEL_DRY|g" $CONF
-    $DOCKER exec mydb sed -i "s|FREQAIMODEL_LIVE|$FREQAIMODEL_LIVE|g" $CONF
+    docker exec mydb curl -sf -o "$CONF" "$SUPERVISORD_CONF"
+    docker exec mydb sed -i "s|FREQAIMODEL_DRY|$FREQAIMODEL_DRY|g" $CONF
+    docker exec mydb sed -i "s|FREQAIMODEL_LIVE|$FREQAIMODEL_LIVE|g" $CONF
 
-    $DOCKER exec mydb mkdir -p "$(dirname "$EXCHANGE_DRY")"
-    $DOCKER exec mydb curl -sf -o "$EXCHANGE_DRY" "$CONFIG_EXCHANGE"
-    $DOCKER exec mydb mkdir -p "$(dirname "$EXCHANGE_LIVE")"
-    $DOCKER exec mydb curl -sf -o "$EXCHANGE_LIVE" "$CONFIG_EXCHANGE"
-    $DOCKER exec mydb sed -i "s|your_exchange_key|$API_KEY|g" $EXCHANGE_LIVE
-    $DOCKER exec mydb sed -i "s|your_exchange_secret|$API_SECRET|g" $EXCHANGE_LIVE
+    docker exec mydb mkdir -p "$(dirname "$EXCHANGE_DRY")"
+    docker exec mydb curl -sf -o "$EXCHANGE_DRY" "$CONFIG_EXCHANGE"
+    docker exec mydb mkdir -p "$(dirname "$EXCHANGE_LIVE")"
+    docker exec mydb curl -sf -o "$EXCHANGE_LIVE" "$CONFIG_EXCHANGE"
+    docker exec mydb sed -i "s|your_exchange_key|$API_KEY|g" $EXCHANGE_LIVE
+    docker exec mydb sed -i "s|your_exchange_secret|$API_SECRET|g" $EXCHANGE_LIVE
 
-    $DOCKER exec mydb sed -i "s|TELEGRAM_CHAT_ID|$TELEGRAM_CHAT_ID|g" /freqtrade.sh
-    $DOCKER exec mydb sed -i "s|WARNING_BOT_TOKEN|$WARNING_BOT_TOKEN|g" /freqtrade.sh
+    docker exec mydb sed -i "s|TELEGRAM_CHAT_ID|$TELEGRAM_CHAT_ID|g" /freqtrade.sh
+    docker exec mydb sed -i "s|WARNING_BOT_TOKEN|$WARNING_BOT_TOKEN|g" /freqtrade.sh
 
-    $DOCKER exec mydb bash -c "jq --argjson pairs '$PAIRS' '.exchange.pair_whitelist = \$pairs' '$EXCHANGE_DRY' > config.tmp && mv config.tmp '$EXCHANGE_DRY'"
-    $DOCKER exec mydb bash -c "jq --argjson pairs '$PAIRS' '.exchange.pair_whitelist = \$pairs' '$EXCHANGE_LIVE' > config.tmp && mv config.tmp '$EXCHANGE_LIVE'"
+    docker exec mydb bash -c "jq --argjson pairs '$PAIRS' '.exchange.pair_whitelist = \$pairs' '$EXCHANGE_DRY' > config.tmp && mv config.tmp '$EXCHANGE_DRY'"
+    docker exec mydb bash -c "jq --argjson pairs '$PAIRS' '.exchange.pair_whitelist = \$pairs' '$EXCHANGE_LIVE' > config.tmp && mv config.tmp '$EXCHANGE_LIVE'"
 
   else
   
-    if $DOCKER exec mydb ls "$DRY_LOG" &>/dev/null; then
+    if docker exec mydb ls "$DRY_LOG" &>/dev/null; then
       echo -e "$hr\nLive mode is worse than dry-run.\nLet dry-run to take over the live mode."
             
       DIRS=(
@@ -309,32 +418,32 @@ elif [[ "${JOBS_ID}" == "3" ]]; then
         "PARAMS_JSON"
       )
 
-      $DOCKER exec mydb sed -i 's/_dry/_dry_/g' $CONF
-      $DOCKER exec mydb sed -i 's/_live/_live_/g' $CONF
-      $DOCKER exec mydb sed -i 's/_dry_/_live/g' $CONF
-      $DOCKER exec mydb sed -i 's/_live_/_dry/g' $CONF
+      docker exec mydb sed -i 's/_dry/_dry_/g' $CONF
+      docker exec mydb sed -i 's/_live/_live_/g' $CONF
+      docker exec mydb sed -i 's/_dry_/_live/g' $CONF
+      docker exec mydb sed -i 's/_live_/_dry/g' $CONF
 
-      $DOCKER exec mydb sed -i "s|8082|8081|g" $CONFIG_DRY
-      $DOCKER exec mydb sed -i "s|8081|8082|g" $CONFIG_LIVE
-      $DOCKER exec mydb sed -i "s|tradesv3_live|tradesv3_dry|g" $CONFIG_DRY
-      $DOCKER exec mydb sed -i "s|tradesv3_dry|tradesv3_live|g" $CONFIG_LIVE
+      docker exec mydb sed -i "s|8082|8081|g" $CONFIG_DRY
+      docker exec mydb sed -i "s|8081|8082|g" $CONFIG_LIVE
+      docker exec mydb sed -i "s|tradesv3_live|tradesv3_dry|g" $CONFIG_DRY
+      docker exec mydb sed -i "s|tradesv3_dry|tradesv3_live|g" $CONFIG_LIVE
 
-      $DOCKER exec mydb sed -i "s|your_exchange_key|$API_KEY|g" $EXCHANGE_LIVE
-      $DOCKER exec mydb sed -i "s|your_exchange_secret|$API_SECRET|g" $EXCHANGE_LIVE
+      docker exec mydb sed -i "s|your_exchange_key|$API_KEY|g" $EXCHANGE_LIVE
+      docker exec mydb sed -i "s|your_exchange_secret|$API_SECRET|g" $EXCHANGE_LIVE
 
-      $DOCKER exec mydb sed -i 's|"dry_run": false|"dry_run": true|g' $CONFIG_DRY
-      $DOCKER exec mydb sed -i 's|"dry_run": true|"dry_run": true|g' $CONFIG_LIVE
-      $DOCKER exec mydb sed -i "s|$TRADING_BOT_TOKEN|$MONITOR_BOT_TOKEN|g" $CONFIG_DRY
-      $DOCKER exec mydb sed -i "s|$MONITOR_BOT_TOKEN|$TRADING_BOT_TOKEN|g" $CONFIG_LIVE
-      $DOCKER exec mydb bash -c "jq '.telegram.enabled = true' '$CONFIG_DRY' > /tmp/c && mv /tmp/c '$CONFIG_DRY'"
-      $DOCKER exec mydb bash -c "jq '.telegram.enabled = true' '$CONFIG_LIVE' > /tmp/c && mv /tmp/c '$CONFIG_LIVE'"
+      docker exec mydb sed -i 's|"dry_run": false|"dry_run": true|g' $CONFIG_DRY
+      docker exec mydb sed -i 's|"dry_run": true|"dry_run": true|g' $CONFIG_LIVE
+      docker exec mydb sed -i "s|$TRADING_BOT_TOKEN|$MONITOR_BOT_TOKEN|g" $CONFIG_DRY
+      docker exec mydb sed -i "s|$MONITOR_BOT_TOKEN|$TRADING_BOT_TOKEN|g" $CONFIG_LIVE
+      docker exec mydb bash -c "jq '.telegram.enabled = true' '$CONFIG_DRY' > /tmp/c && mv /tmp/c '$CONFIG_DRY'"
+      docker exec mydb bash -c "jq '.telegram.enabled = true' '$CONFIG_LIVE' > /tmp/c && mv /tmp/c '$CONFIG_LIVE'"
 
       curl -L -s -X PATCH \
         -H "Accept: application/vnd.github+json" \
         -H "Authorization: Bearer $GH_TOKEN" \
         -H "X-GitHub-Api-Version: 2022-11-28" \
         -d "$(jq -n '{name:"PARAMS_DRY", value:$value}' \
-        --arg value "$($DOCKER exec mydb cat /home/runner/data_dry/strategies/fibbo.json)")" \
+        --arg value "$(docker exec mydb cat /home/runner/data_dry/strategies/fibbo.json)")" \
         https://api.github.com/repos/$GITHUB_REPOSITORY/actions/variables/PARAMS_DRY
 
       curl -L -s -X PATCH \
@@ -342,7 +451,7 @@ elif [[ "${JOBS_ID}" == "3" ]]; then
         -H "Authorization: Bearer $GH_TOKEN" \
         -H "X-GitHub-Api-Version: 2022-11-28" \
         -d "$(jq -n '{name:"PARAMS_LIVE", value:$value}' \
-        --arg value "$($DOCKER exec mydb cat /home/runner/data_live/strategies/fibbo.json)")" \
+        --arg value "$(docker exec mydb cat /home/runner/data_live/strategies/fibbo.json)")" \
         https://api.github.com/repos/$GITHUB_REPOSITORY/actions/variables/PARAMS_LIVE
 
       curl -L -s -X PATCH \
@@ -350,7 +459,7 @@ elif [[ "${JOBS_ID}" == "3" ]]; then
         -H "Authorization: Bearer $GH_TOKEN" \
         -H "X-GitHub-Api-Version: 2022-11-28" \
         -d "$(jq -n '{name:"PARAMS_DRY", value:$value}' \
-        --arg value "$($DOCKER exec mydb cat /home/runner/data_dry/strategies/fibbo.json)")" \
+        --arg value "$(docker exec mydb cat /home/runner/data_dry/strategies/fibbo.json)")" \
         https://api.github.com/repos/$SOURCE_REPOSITORY/actions/variables/PARAMS_DRY
 
       curl -L -s -X PATCH \
@@ -358,11 +467,11 @@ elif [[ "${JOBS_ID}" == "3" ]]; then
         -H "Authorization: Bearer $GH_TOKEN" \
         -H "X-GitHub-Api-Version: 2022-11-28" \
         -d "$(jq -n '{name:"PARAMS_LIVE", value:$value}' \
-        --arg value "$($DOCKER exec mydb cat /home/runner/data_live/strategies/fibbo.json)")" \
+        --arg value "$(docker exec mydb cat /home/runner/data_live/strategies/fibbo.json)")" \
         https://api.github.com/repos/$SOURCE_REPOSITORY/actions/variables/PARAMS_LIVE
 
       # Update the current file SHA of default branch
-      CONTENT=$($DOCKER exec -i mydb sh -lc 'cat /home/runner/data_live/strategies/fibbo.json' | $BASE64 -w 0)
+      CONTENT=$(docker exec -i mydb sh -lc 'cat /home/runner/data_live/strategies/fibbo.json' | base64 -w 0)
       FILE_PATH="user_data/strategies/tested/fibbo.json"
       SHA=$(curl -fsSLsS \
         -H "Accept: application/vnd.github+json" \
@@ -395,14 +504,14 @@ elif [[ "${JOBS_ID}" == "3" ]]; then
         "PARAMS_JSON"
       )
 
-      $DOCKER exec mydb bash -c "jq '.telegram.enabled = true' '$CONFIG_LIVE' > /tmp/c && mv /tmp/c '$CONFIG_LIVE'"
-      $DOCKER exec mydb bash -c "jq '.telegram.enabled = true | .api_server.listen_port = 8081' $CONFIG > $CONFIG_DRY"
-      $DOCKER exec mydb sed -i "s|your_telegram_token|$MONITOR_BOT_TOKEN|g" $CONFIG_DRY
-      $DOCKER exec mydb sed -i "s|tradesv3|tradesv3_dry|g" $CONFIG_DRY
-      $DOCKER exec mydb sed -i "s|RUN_MODE=\"dry\",FREQAI_MODEL=\"[^\"]*\"|RUN_MODE=\"dry\",FREQAI_MODEL=\"$FREQAIMODEL_DRY\"|g" $CONF
-      $DOCKER exec mydb mkdir -p "$(dirname "$EXCHANGE_DRY")"
-      $DOCKER exec mydb curl -sf -o "$EXCHANGE_DRY" "$CONFIG_EXCHANGE"
-      $DOCKER exec mydb bash -c "jq --argjson pairs '$PAIRS' '.exchange.pair_whitelist = \$pairs' '$EXCHANGE_DRY' > config.tmp && mv config.tmp '$EXCHANGE_DRY'"
+      docker exec mydb bash -c "jq '.telegram.enabled = true' '$CONFIG_LIVE' > /tmp/c && mv /tmp/c '$CONFIG_LIVE'"
+      docker exec mydb bash -c "jq '.telegram.enabled = true | .api_server.listen_port = 8081' $CONFIG > $CONFIG_DRY"
+      docker exec mydb sed -i "s|your_telegram_token|$MONITOR_BOT_TOKEN|g" $CONFIG_DRY
+      docker exec mydb sed -i "s|tradesv3|tradesv3_dry|g" $CONFIG_DRY
+      docker exec mydb sed -i "s|RUN_MODE=\"dry\",FREQAI_MODEL=\"[^\"]*\"|RUN_MODE=\"dry\",FREQAI_MODEL=\"$FREQAIMODEL_DRY\"|g" $CONF
+      docker exec mydb mkdir -p "$(dirname "$EXCHANGE_DRY")"
+      docker exec mydb curl -sf -o "$EXCHANGE_DRY" "$CONFIG_EXCHANGE"
+      docker exec mydb bash -c "jq --argjson pairs '$PAIRS' '.exchange.pair_whitelist = \$pairs' '$EXCHANGE_DRY' > config.tmp && mv config.tmp '$EXCHANGE_DRY'"
     fi 
   fi
 
@@ -416,9 +525,9 @@ elif [[ "${JOBS_ID}" == "3" ]]; then
     INIT_FILE="${DIR_PATH}/ft_client/test_client/pythonCode/__init__.py"
     COMPILE_FILE="${DIR_PATH}/ft_client/test_client/pythonCode/compile.py"
 
-    $DOCKER exec mydb mkdir -p "$(dirname "$ARTIFACT")"
-    $DOCKER exec mydb sed -i 's/^\(\s*\)#"compile",/\1"compile",/' $INIT_FILE
-    [[ "${BYPASS_LEXERING}" == "false" ]] && $DOCKER exec mydb sed -i 's/^\(\s*\)"compile",/\1#"compile",/' $INIT_FILE
+    docker exec mydb mkdir -p "$(dirname "$ARTIFACT")"
+    docker exec mydb sed -i 's/^\(\s*\)#"compile",/\1"compile",/' $INIT_FILE
+    [[ "${BYPASS_LEXERING}" == "false" ]] && docker exec mydb sed -i 's/^\(\s*\)"compile",/\1#"compile",/' $INIT_FILE
 
     echo -e "$hr\nFolder: ${DIR_PATH} → Params: ${PARAM_NAME}"
     for REL_PATH in "${FILES[@]}"; do
@@ -426,18 +535,18 @@ elif [[ "${JOBS_ID}" == "3" ]]; then
       DEST_PATH="${DIR_PATH}/${REL_PATH}"
 
       # Ensure parent directory exists (no file existence check)
-      $DOCKER exec mydb mkdir -p "$(dirname "$DEST_PATH")"
-      $DOCKER exec mydb rm -rf "$(dirname "$DEST_PATH")/strategies/__pycache__"
-      $DOCKER exec mydb rm -rf "$(dirname "$DEST_PATH")/strategies/utils/__pycache__"
+      docker exec mydb mkdir -p "$(dirname "$DEST_PATH")"
+      docker exec mydb rm -rf "$(dirname "$DEST_PATH")/strategies/__pycache__"
+      docker exec mydb rm -rf "$(dirname "$DEST_PATH")/strategies/utils/__pycache__"
 
       # Download with retries (always overwrite
       for attempt in $(seq 1 $MAX_RETRIES); do
         echo "⌛ [Attempt $attempt/$MAX_RETRIES] Downloading: $REL_PATH"
     
-        if $DOCKER exec mydb curl -sf -o "$DEST_PATH" "$DOWNLOAD_URL"; then
-          if $DOCKER exec mydb test -s "$DEST_PATH"; then
-            [[ "$DEST_PATH" == *.sh ]] && $DOCKER exec mydb chmod +x "$DEST_PATH"
-            [[ "$DEST_PATH" == *config_pairlist* && "$BYPASS_LEXERING" != "false" ]] && "$DOCKER" exec mydb bash -c "jq '.pairlists = [{\"method\": \"StaticPairList\"}]' \"$DEST_PATH\" > tmp.json && mv tmp.json \"$DEST_PATH\""
+        if docker exec mydb curl -sf -o "$DEST_PATH" "$DOWNLOAD_URL"; then
+          if docker exec mydb test -s "$DEST_PATH"; then
+            [[ "$DEST_PATH" == *.sh ]] && docker exec mydb chmod +x "$DEST_PATH"
+            [[ "$DEST_PATH" == *config_pairlist* && "$BYPASS_LEXERING" != "false" ]] && "docker" exec mydb bash -c "jq '.pairlists = [{\"method\": \"StaticPairList\"}]' \"$DEST_PATH\" > tmp.json && mv tmp.json \"$DEST_PATH\""
             echo "✅ [SUCCESS] Downloaded: $DEST_PATH"
             break
           else
@@ -456,19 +565,19 @@ elif [[ "${JOBS_ID}" == "3" ]]; then
       done
     done
 
-    $DOCKER exec mydb bash -c \
+    docker exec mydb bash -c \
       "curl -s -H 'Authorization: token $GH_TOKEN' -H 'Accept: application/vnd.github.v3+json' \
       https://api.github.com/repos/$GITHUB_REPOSITORY/actions/variables/ORGS_JSON \
       | jq -r '.value' > $ARTIFACT"
-    $DOCKER exec mydb bash -c \
+    docker exec mydb bash -c \
       "curl -s -H 'Authorization: token $GH_TOKEN' -H 'Accept: application/vnd.github.v3+json' \
       https://api.github.com/repos/$GITHUB_REPOSITORY/actions/variables/${PARAM_NAME} \
       | jq -r '.value' > ${DIR_PATH}/strategies/fibbo.json"
-    $DOCKER exec -e DIR_PATH="$DIR_PATH" mydb bash -c '
+    docker exec -e DIR_PATH="$DIR_PATH" mydb bash -c '
       jq --slurpfile fibbo "$DIR_PATH/strategies/fibbo.json" ".stoploss = \$fibbo[0].params.stoploss.stoploss" \
       "$DIR_PATH/config.json" > /tmp/c && mv /tmp/c "$DIR_PATH/config.json"
     '
-    $DOCKER exec -e BEARER="$BEARER" mydb bash -c \
+    docker exec -e BEARER="$BEARER" mydb bash -c \
       "bash ${SCRIPT_PATH} ${ID:-30} $JOBS_ID $APP_PATH $DIR_PATH $PARAM_NAME $ARTIFACT $HYPEROPT_PARAM $COMPILE_FILE $BYPASS_LEXERING"
 
   done
@@ -501,7 +610,7 @@ else
   echo -e "\n$hr\nWORKSPACE\n$hr" && ls -alR .
 
   message="Update main.yml file"
-  if [[ "$BYPASS_LEXERING" == "true" ]]; then
+  if [[ "$RUN_MODE" != "MEC30" || "$BYPASS_LEXERING" == "true" ]]; then
     sed -i 's/pages-build-deployment/pages-build/g' "$1"
     message="Rename pages-build-deployment to pages-build"
   fi

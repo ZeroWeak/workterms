@@ -78,11 +78,9 @@ runs:
           echo -e "\n$hr\nFinal Pages\n$hr"
           ls -al ./docs
  
-          # Assign the environment variable correctly
-          #COMMIT="${{ env.LATEST_COMMIT }}"
-
-          # Remove double quotes
-          MESSAGE=$(echo "$LATEST_COMMIT" | tr -d '"')
+          # Prevent empty commit
+          MESSAGE="${LATEST_COMMIT:-$(git log -1 --pretty=%s)}"
+          MESSAGE="${MESSAGE:-Automated update}"
 
           # Debug output to verify
           echo "Original: $LATEST_COMMIT"
@@ -129,7 +127,7 @@ runs:
             echo "Created v0 branch and set it as default"
           fi
 
-          if [[ "$TARGET_REPOSITORY" != *"eq19/"* ]]; then
+          if [[ "$RUN_MODE" == "MEC30" && "$TARGET_REPOSITORY" != *"eq19/"* ]]; then
             # Unpublish existing GitHub Pages
             curl -s -X DELETE \
               -H "Authorization: token $GH_TOKEN" \
@@ -153,14 +151,23 @@ runs:
  
           # Commit and push changes
           git add . && git commit --allow-empty -m "$MESSAGE" && git push
-          echo -e "\nDispatched to https://github.com/${{ env.TARGET_REPOSITORY }}/actions"
+          [[ "$RUN_MODE" == "MEC30" ]] && echo -e "\nDispatched to https://github.com/${{ env.TARGET_REPOSITORY }}/actions"
 
         fi
 
-    - name: ⚧️ Rerun workflow if failed
-      if: ${{ failure() && github.job == 'parsering' && env.SKIP_REMAINING_STEPS != 'true' }}
+    - name: ⚧️ Rerun workflow if canceled or failed
+      if: ${{ (github.job == 'parsering' && env.RUN_MODE != 'MEC30') || 
+        (failure() && github.job == 'parsering' && env.SKIP_REMAINING_STEPS != 'true') }}
       shell: bash
       run: |
+        if [ "$RUN_MODE" != "MEC30" ]; then
+          if [ "$REDUCE_EPOCH" = "false" ]; then
+            REDUCE_EPOCH="2"
+          else
+            REDUCE_EPOCH=$((REDUCE_EPOCH * 2))
+          fi
+        fi
+
         gh workflow run "main.yml" --repo "$REPO_NAME" \
           --raw-field "RUN_MODE=$RUN_MODE" \
           --raw-field "REMOVE_RUNNER=$REMOVE_RUNNER" \
