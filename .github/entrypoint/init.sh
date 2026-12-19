@@ -13,8 +13,7 @@ freqtrade_total_profit() {
   local CONFIG="/home/runner/data_$2/config.json"
   
   docker exec mydb bash -c "jq '.telegram.enabled = false' '$CONFIG' > /tmp/c && mv /tmp/c '$CONFIG'"
-  docker exec mydb supervisorctl start "freqtrade_$MODE"
-  sleep 120
+  docker exec mydb supervisorctl start "freqtrade_$MODE" && sleep 120
 
   # Get daily profit
   local DAILY
@@ -38,8 +37,8 @@ freqtrade_total_profit() {
   echo "------------------------"
   echo "TOTAL     : $TOTAL IDR"
 
-  docker exec mydb supervisorctl stop "freqtrade_$MODE"
-  sleep 10
+  docker exec mydb supervisorctl stop "freqtrade_$MODE" && sleep 10
+  docker exec mydb bash -c "jq '.telegram.enabled = true' '$CONFIG' > /tmp/c && mv /tmp/c '$CONFIG'"
 }
 
 set_config() {
@@ -328,10 +327,7 @@ elif [[ "${JOBS_ID}" == "3" ]]; then
   BASE_URL="https://raw.githubusercontent.com/eq19/maps/$MAP_BRANCH/user_data"
   PARAMS_URL="https://raw.githubusercontent.com/eq19/maps/$MAP_BRANCH/pythonCode/params.py"
 
-  # Get the config value and save to file.json
-  curl -s -H "Authorization: token $GH_TOKEN" -H "Accept: application/vnd.github.v3+json" \
-    "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/variables/ORGS_JSON" \
-    | jq -r '.value' > $RUNNER_TEMP/_data/orgs.json
+  # Get the config value
   curl -s -H "Authorization: token $GH_TOKEN" -H "Accept: application/vnd.github.v3+json" \
     "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/variables/JEKYLL_CONFIG" \
     | jq -r '.value' > $RUNNER_TEMP/_config.yml
