@@ -122,27 +122,30 @@ echo 'TARGET_REPOSITORY='${TARGET_REPOSITORY} >> ${GITHUB_ENV}
 TARGET_REPO="https://${GITHUB_ACTOR}:${GH_TOKEN}@github.com/${TARGET_REPOSITORY}.git"
 REMOTE_REPO="https://${GITHUB_ACTOR}:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
 
+curl -fsSL "https://api.github.com/users/eq19/events/public" \
+  > "$RUNNER_TEMP/events.json"
+
 COMMIT=""
 while IFS=$'\t' read -r repo before head; do
-  [[ -n "$COMMIT" ]] && break   # stop once we found one
+  [[ -z "$repo" || -z "$before" || -z "$head" ]] && continue
 
-  msg=$(curl -s "https://api.github.com/repos/$repo/compare/$before...$head" |
-    jq -r '
-      .commits[]?
-      | .commit.message
-      | split("\n")[0]
-      | select(test("null|update|workflows|page-builds"; "i") | not)
-    ' | head -n 1)
+  curl -fsSL "https://api.github.com/repos/$repo/compare/$before...$head" \
+    > "$RUNNER_TEMP/compare.json" || continue
 
-  [[ -n "$msg" ]] && COMMIT="$msg"
-done < <(
-  curl -s "https://api.github.com/users/eq19/events/public" |
-  jq -r '.[] | select(.type == "PushEvent") |
-    [.repo.name, .payload.before, .payload.head] | @tsv'
-)
+  msg=$(jq -r '
+    .commits[]?
+    | .commit.message
+    | split("\n")[0]
+    | select(test("update|workflows|pages-build"; "i") | not)
+  ' "$RUNNER_TEMP/compare.json" | head -n 1)
 
-LATEST_COMMIT="${COMMIT:-update by workspace}"
-printf 'LATEST_COMMIT=%s\n' "$LATEST_COMMIT" >> "$GITHUB_ENV"
+  if [[ -n "$msg" && "$msg" != "null" ]]; then
+    COMMIT="$msg"
+    break
+  fi
+done < <(jq -r '.[] | select(.type == "PushEvent") | [.repo.name, .payload.before, .payload.head] | @tsv' "$RUNNER_TEMP/events.json")
+
+printf 'LATEST_COMMIT=%s\n' "${COMMIT:-update by workspace}" >> "$GITHUB_ENV"
 
 if [[ "${JOBS_ID}" == "1" ]]; then
 
