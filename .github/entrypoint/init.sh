@@ -15,25 +15,25 @@ freqtrade_total_profit() {
   docker exec mydb bash -c "jq '.telegram.enabled = false' '$CONFIG' > /tmp/c && mv /tmp/c '$CONFIG'"
   docker exec mydb supervisorctl start "freqtrade_$MODE" && sleep 120
 
-  # Get daily profit
-  local DAILY
-  DAILY=$(curl -s -u "$USER:$PASS" \
-    "http://172.17.0.1:${PORT}/api/v1/daily" \
-    | jq '[.data[].abs_profit // 0] | add // 0')
-  
   # Get open profit
   local OPEN
   OPEN=$(curl -s -u "$USER:$PASS" \
     "http://172.17.0.1:${PORT}/api/v1/status" \
     | jq '[.[].profit_abs // 0] | add // 0')
   
+  # Get close profit
+  local CLOSE
+  CLOSE=$(curl -s -u "$USER:$PASS" \
+    "http://172.17.0.1:${PORT}/api/v1/performance" \
+    | jq '[.[].profit_abs // 0] | add // 0')
+  
   # Calculate total and set as global variable
   declare -g TOTAL
 
-  TOTAL=$(echo "$DAILY + $OPEN" | bc -l)
+  TOTAL=$(echo "$OPEN + $CLOSE" | bc -l)
   echo "Port      : $PORT ($MODE)"
-  echo "Weekly PnL: $DAILY IDR"
   echo "Open PnL  : $OPEN IDR"
+  echo "Close PnL : $CLOSE IDR"
   echo "------------------------"
   echo "TOTAL     : $TOTAL IDR"
 
@@ -122,20 +122,25 @@ echo 'TARGET_REPOSITORY='${TARGET_REPOSITORY} >> ${GITHUB_ENV}
 TARGET_REPO="https://${GITHUB_ACTOR}:${GH_TOKEN}@github.com/${TARGET_REPOSITORY}.git"
 REMOTE_REPO="https://${GITHUB_ACTOR}:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
 
-API_URL="https://api.github.com/users/eq19/events/public"
-#COMMIT=$(curl -s "$API_URL" | jq ".[0].payload.commits[0].message")
+COMMIT=""
+while IFS=$'\t' read -r repo before head; do
+  [[ -n "$COMMIT" ]] && break   # stop once we found one
 
-COMMIT="$(
-  curl -fsS "$API_URL" |
-    jq -r '[
-      .[]?
-      | select(.type == "PushEvent")
-      | .payload.commits[0].message?
-      | select(type == "string" and length > 0)
-    ] | first // "" | split("\n")[0]'
-)" || COMMIT=""
+  msg=$(curl -s "https://api.github.com/repos/$repo/compare/$before...$head" |
+    jq -r '
+      .commits[]?
+      | .commit.message
+      | split("\n")[0]
+      | select(test("null|update|workflows|page-builds"; "i") | not)
+    ' | head -n 1)
 
-[[ "$COMMIT" == "null" ]] && COMMIT=""
+  [[ -n "$msg" ]] && COMMIT="$msg"
+done < <(
+  curl -s "https://api.github.com/users/eq19/events/public" |
+  jq -r '.[] | select(.type == "PushEvent") |
+    [.repo.name, .payload.before, .payload.head] | @tsv'
+)
+
 LATEST_COMMIT="${COMMIT:-update by workspace}"
 printf 'LATEST_COMMIT=%s\n' "$LATEST_COMMIT" >> "$GITHUB_ENV"
 
@@ -268,6 +273,8 @@ elif [[ "${JOBS_ID}" == "3" ]]; then
 
     if [[ "$RUN_MODE" != "MEC30" ]]; then
       if [ -n "$TOTAL1" ] && [ $(echo "$TOTAL1 <= 0" | bc) -eq 1 ]; then
+        echo 'FREQTRADE_MODE=freqtrade_live' >> "$GITHUB_ENV"
+      elif [ -n "$TOTAL1" ] && [ -n "$TOTAL2" ] && [ $(echo "$TOTAL1 > 0 && $TOTAL2 > $TOTAL1" | bc) -eq 1 ]; then
         echo 'FREQTRADE_MODE=freqtrade_live' >> "$GITHUB_ENV"
       fi
       exit 0
@@ -414,6 +421,7 @@ elif [[ "${JOBS_ID}" == "3" ]]; then
   else
   
     if docker exec mydb ls "$DRY_LOG" &>/dev/null; then
+      echo 'FREQTRADE_MODE=freqtrade_live' >> "$GITHUB_ENV"
       echo -e "$hr\nLive mode is worse than dry-run.\nLet dry-run to take over the live mode."
             
       DIRS=(
