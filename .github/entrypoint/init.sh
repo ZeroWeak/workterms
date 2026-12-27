@@ -19,19 +19,23 @@ freqtrade_total_profit() {
   local OPEN
   OPEN=$(curl -s -u "$USER:$PASS" \
     "http://172.17.0.1:${PORT}/api/v1/status" \
-    | jq '[.[].profit_abs // 0] | add // 0')
+    | jq '[.[].profit_abs // 0] | add // 0 | round')
   
   # Get close profit
   local CLOSE
   CLOSE=$(curl -s -u "$USER:$PASS" \
     "http://172.17.0.1:${PORT}/api/v1/performance" \
-    | jq '[.[].profit_abs // 0] | add // 0')
-  
-  # Calculate total and set as global variable
-  declare -g TOTAL
+    | jq '[.[].profit_abs // 0] | add // 0 | round')
 
+  # Calculate and set as global variable
+  declare -g DAYS TOTAL
   TOTAL=$(echo "$OPEN + $CLOSE" | bc -l)
+  DAYS=$(curl -s -u "$USER:$PASS" \
+    "http://172.17.0.1:${PORT}/api/v1/health" \
+    | jq -r '((now - .bot_start_ts) / 86400 * 100 | floor) / 100')
+
   echo "Port      : $PORT ($MODE)"
+  echo "Running   : $DAYS days"
   echo "Open PnL  : $OPEN IDR"
   echo "Close PnL : $CLOSE IDR"
   echo "------------------------"
@@ -125,8 +129,8 @@ REMOTE_REPO="https://${GITHUB_ACTOR}:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}
 curl -fsSL "https://api.github.com/users/eq19/events/public" > events.json
 
 # Seed RANDOM from high-resolution time so each run differs.
-RANDOM=$(date +%s%N 2>/dev/null | tail -c 6 || echo $RANDOM)
-
+RANDOM=$({ date +%s%N 2>/dev/null | tail -c 6 | sed 's/^0*//'; } || echo "$RANDOM")
+RANDOM=${RANDOM:-0}
 ALL_MSGS=()
 
 while IFS=$'\t' read -r repo before head; do
@@ -263,7 +267,7 @@ elif [[ "${JOBS_ID}" == "2" ]]; then
   
 elif [[ "${JOBS_ID}" == "3" ]]; then
 
-  echo 'FREQTRADE_MODE=freqtrade_dry' >> "$GITHUB_ENV"
+  MODE=freqtrade_dry
   if ! docker exec mydb sh -c 'test -d /home/runner/data_dry && test -d /home/runner/data_live'; then
 
     # Setup freqtrade userdir for dry mode
@@ -287,25 +291,38 @@ elif [[ "${JOBS_ID}" == "3" ]]; then
     echo -e "\n$hr\nTotal Profit Dry-run vs Live Mode\n$hr"
     freqtrade_total_profit 8081 dry
     TOTAL1=$TOTAL
+    DAYS1=$DAYS
 
     echo -e "\n$hr\n"
     freqtrade_total_profit 8082 live
     TOTAL2=$TOTAL
+    DAYS2=$DAYS
 
     if [[ "$RUN_MODE" != "MEC30" ]]; then
-      if [ -n "$TOTAL1" ] && [ $(echo "$TOTAL1 <= 0" | bc) -eq 1 ]; then
-        echo 'FREQTRADE_MODE=freqtrade_live' >> "$GITHUB_ENV"
-      elif [ -n "$TOTAL1" ] && [ -n "$TOTAL2" ] && [ $(echo "$TOTAL1 > 0 && $TOTAL2 > $TOTAL1" | bc) -eq 1 ]; then
-        echo 'FREQTRADE_MODE=freqtrade_live' >> "$GITHUB_ENV"
+
+      if [ "$(echo "$TOTAL1 <= 0" | bc -l)" -eq 1 ]; then
+        MODE=freqtrade_live
+      elif [ "$(echo "$TOTAL1 > 0 && $TOTAL2 > $TOTAL1" | bc -l)" -eq 1 ]; then
+        MODE=freqtrade_live
       fi
+
+      echo -e "\n$hr\nFREQTRADE_MODE set to $MODE\n"
+      echo "FREQTRADE_MODE=$MODE" >> "$GITHUB_ENV"
+      EXCHANGE_LIVE="/home/runner/data_live/config_examples/config_exchange.example.json"
+      docker exec mydb sed -i "s|your_exchange_secret|$ACCESS_KEY|g" $EXCHANGE_LIVE
       exit 0
+
     fi
     
-    if [ -n "$TOTAL1" ] && [ -n "$TOTAL2" ] && \
-      [ $(echo "$TOTAL1 > 0" | bc) -eq 1 ] && \
-      [ $(echo "$TOTAL1 > $TOTAL2" | bc) -eq 1 ]; then
-
+    if [ "$(echo "$TOTAL1 > 0 && $TOTAL1 > $TOTAL2" | bc -l)" -eq 1 ]; then
+    
       echo "Dry-run is better than Live mode"
+      if [ "$(echo "$DAYS1 < 3" | bc -l)" -eq 1 ]; then
+        echo -e "\n$hr\nFREQTRADE_MODE set to $MODE\n"
+        echo "FREQTRADE_MODE=$MODE" >> "$GITHUB_ENV"
+        exit 0
+      fi
+    
       docker exec mydb mv /home/runner/data_dry /home/runner/data_dry_
       docker exec mydb mv /home/runner/data_live /home/runner/data_live_
       docker exec mydb mv /home/runner/data_dry_ /home/runner/data_live
@@ -442,7 +459,8 @@ elif [[ "${JOBS_ID}" == "3" ]]; then
   else
   
     if docker exec mydb ls "$DRY_LOG" &>/dev/null; then
-      echo 'FREQTRADE_MODE=freqtrade_live' >> "$GITHUB_ENV"
+
+      #MODE=freqtrade_live
       echo -e "$hr\nLive mode is worse than dry-run.\nLet dry-run to take over the live mode."
             
       DIRS=(
@@ -466,7 +484,7 @@ elif [[ "${JOBS_ID}" == "3" ]]; then
       docker exec mydb sed -i "s|your_exchange_secret|$ACCESS_KEY|g" $EXCHANGE_LIVE
 
       docker exec mydb sed -i 's|"dry_run": false|"dry_run": true|g' $CONFIG_DRY
-      docker exec mydb sed -i 's|"dry_run": true|"dry_run": true|g' $CONFIG_LIVE
+      docker exec mydb sed -i 's|"dry_run": true|"dry_run": false|g' $CONFIG_LIVE
       docker exec mydb sed -i "s|$TRADING_BOT_TOKEN|$MONITOR_BOT_TOKEN|g" $CONFIG_DRY
       docker exec mydb sed -i "s|$MONITOR_BOT_TOKEN|$TRADING_BOT_TOKEN|g" $CONFIG_LIVE
       docker exec mydb bash -c "jq '.telegram.enabled = true' '$CONFIG_DRY' > /tmp/c && mv /tmp/c '$CONFIG_DRY'"
@@ -616,7 +634,8 @@ elif [[ "${JOBS_ID}" == "3" ]]; then
 
   done
 
-  echo -e "\n🚀 All files updated (forced overwrite)!"
+  echo -e "\n🚀 All files updated (forced overwrite)!\nFREQTRADE_MODE set to $MODE"
+  echo "FREQTRADE_MODE=$MODE" >> "$GITHUB_ENV"
 
 else
 
