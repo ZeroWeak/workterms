@@ -57,7 +57,7 @@ runs:
         fi
 
     - name: ⚧️ Prepare workspace
-      if: ${{ env.PASS == 'true' }}
+      if: ${{ env.RUN_MODE == 'MEC30' }}
       shell: bash
       env:
         BASE: "https://github.com/eq19/eq19.github.io.wiki.git"
@@ -75,17 +75,11 @@ runs:
         git clone https://github.com/eq19/feed gh-base
         git clone --single-branch --branch gh-source $REPO gh-source
 
-        cd gh-source && rm -rf .git
-        # merge only the portions that we need
-        for d in Gemfile assets _sass _plugins _layouts _includes; do
-          rm -rf "$d" && mv -f "$runner_temp/gh-base/$d" .
-        done
-
         cd "$workspace"
-        if [[ "$SKIP_REMAINING_STEPS" != "true" ]]; then
+        if [[ "$SKIP_REMAINING_STEPS" != "true" ]]; then  
           #find -not -path "./.git/*" -not -name ".git" -delete
           find . -mindepth 1 -not -path "./.git/*" -not -name ".git" -delete
-          shopt -s dotglob && mv -f "$runner_temp"/gh-source/* .
+          shopt -s dotglob && rm -rf "$runner_temp"/gh-source/.git && mv -f "$runner_temp"/gh-source/* .
         else
           bash gist.sh "${BASE}" '$(pwd)"
           if [[ "${WIKI}" != "${BASE}" ]]; then
@@ -93,12 +87,17 @@ runs:
           fi
         fi
 
+        # merge only the portions that we need
+        for d in Gemfile assets _sass _plugins _layouts _includes; do
+          rm -rf "$d" && mv -f "$runner_temp/gh-base/$d" .
+        done
+
         echo -e "\n$hr\nCONFIG\n$hr" && cat _config.yml
         echo -e "\n$hr\nWORKSPACE\n$hr" && ls -alR .
 
     - name: 💎 Setup Ruby
       uses: ruby/setup-ruby@v1
-      if: ${{ env.PASS == 'true' }}
+      if: ${{ env.RUN_MODE == 'MEC30' }}
       with:
         cache-version: 1
         rubygems: default
@@ -107,13 +106,14 @@ runs:
 
     - name: Setup .NET SDK
       uses: actions/setup-dotnet@v6
-      if: ${{ env.PASS == 'true' }}
+      if: ${{ env.RUN_MODE == 'MEC30' }}
       with:
         dotnet-version: 8.0.x
 
     - name: 💎 Set ID Token
       id: 'auth'
       uses: 'google-github-actions/auth@v2'
+      if: ${{ env.RUN_MODE == 'MEC30' }}
       with:
         token_format: 'id_token'
         create_credentials_file: false
@@ -121,7 +121,7 @@ runs:
         id_token_audience: 'https://us-central1-marketleader.cloudfunctions.net/function'
 
     - name: ⚧️ Rerun workflow if failed
-      if: ${{ failure() && github.job == 'parsering' && env.SKIP_REMAINING_STEPS != 'true' }}
+      if: ${{ failure() && github.job == 'parsering' }}
       shell: bash
       run: |
         gh workflow run "main.yml" --repo "$REPO_NAME" \
